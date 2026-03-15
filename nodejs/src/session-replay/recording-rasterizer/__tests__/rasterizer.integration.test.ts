@@ -1,6 +1,6 @@
 import * as fs from 'fs/promises'
 
-import { rasterizeRecordingActivity, setBrowserPool } from '../activities'
+import { createActivities } from '../activities'
 import { BrowserPool } from '../browser-pool'
 import { rasterizeRecording } from '../recorder'
 import { uploadToS3 } from '../storage'
@@ -8,7 +8,12 @@ import { RasterizeRecordingInput, RecordingResult } from '../types'
 
 jest.mock('@temporalio/activity', () => ({
     Context: {
-        current: () => ({ info: { activityId: 'test-activity-id' } }),
+        current: () => ({
+            info: {
+                activityId: 'test-activity-1',
+                workflowExecution: { workflowId: 'test-workflow-1', runId: 'test-run-1' },
+            },
+        }),
     },
 }))
 jest.mock('../recorder')
@@ -22,7 +27,6 @@ function baseInput(overrides: Partial<RasterizeRecordingInput> = {}): RasterizeR
     return {
         session_id: 'test-session-123',
         team_id: 1,
-        capture_timeout: 10,
         playback_speed: 4,
         s3_bucket: 'test-bucket',
         s3_key_prefix: 'exports/mp4/team-1/task-1',
@@ -42,174 +46,121 @@ function baseRecordingResult(videoPath: string, overrides: Partial<RecordingResu
     }
 }
 
-describe('rasterizer integration', () => {
+function mockSuccessfulRecording(overrides: Partial<RecordingResult> = {}) {
+    mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
+        await fs.writeFile(outputPath, Buffer.alloc(1024))
+        return baseRecordingResult(outputPath, overrides)
+    })
+}
+
+describe('rasterizeRecordingActivity', () => {
     const mockPool = { stats: { usageCount: 0, activePages: 0 } } as unknown as BrowserPool
+    const activities = createActivities(mockPool)
+    const rasterizeRecordingActivity = activities['rasterize-recording']
 
     beforeEach(() => {
         jest.clearAllMocks()
-        setBrowserPool(mockPool)
         mockedUploadToS3.mockResolvedValue('s3://test-bucket/exports/mp4/team-1/task-1/uuid.mp4')
     })
 
-    afterAll(() => {
-        setBrowserPool(null as any)
+    it('orchestrates recording, upload, and returns complete output', async () => {
+        const inactivityPeriods = [
+            { ts_from_s: 0, ts_to_s: 5, active: true },
+            { ts_from_s: 5, ts_to_s: 10, active: false },
+        ]
+        mockSuccessfulRecording({
+            playback_speed: 1,
+            custom_fps: 24,
+            inactivity_periods: inactivityPeriods,
+        })
+
+        const result = await rasterizeRecordingActivity(baseInput({ playback_speed: 1 }))
+
+        // Verify full output shape
+        expect(result.s3_uri).toBe('s3://test-bucket/exports/mp4/team-1/task-1/uuid.mp4')
+        expect(result.video_duration_s).toBe(3)
+        expect(result.playback_speed).toBe(1)
+        expect(result.show_metadata_footer).toBe(false)
+        expect(result.file_size_bytes).toBeGreaterThan(0)
+
+        // Verify inactivity periods have video timestamps computed
+        expect(result.inactivity_periods[0]).toMatchObject({ recording_ts_from_s: 0, recording_ts_to_s: 5 })
+        expect(result.inactivity_periods[1]).toMatchObject({ recording_ts_from_s: 5, recording_ts_to_s: 5 })
+
+        // Verify timings are populated
+        expect(result.timings.total_s).toBeGreaterThan(0)
+        expect(result.timings.setup_s).toBe(1.5)
+        expect(result.timings.capture_s).toBe(3.2)
+        expect(result.timings.upload_s).toBeGreaterThanOrEqual(0)
+
+        // Verify pool is passed through to rasterizeRecording
+        expect(mockedRasterizeRecording).toHaveBeenCalledWith(
+            mockPool,
+            expect.objectContaining({ session_id: 'test-session-123' }),
+            expect.stringContaining('ph-video-'),
+            undefined,
+            expect.any(Object)
+        )
     })
 
-    describe('activity orchestration', () => {
-        it('throws when browser pool is not initialized', async () => {
-            setBrowserPool(null as any)
-            await expect(rasterizeRecordingActivity(baseInput())).rejects.toThrow('Browser pool not initialized')
-        })
+    it('uploads to the specified S3 bucket and key prefix', async () => {
+        mockSuccessfulRecording()
 
-        it('passes recording result metadata through to output', async () => {
-            const inactivityPeriods = [
-                { ts_from_s: 0, ts_to_s: 5, active: true, recording_ts_from_s: 0, recording_ts_to_s: 2 },
-                { ts_from_s: 5, ts_to_s: null, active: false },
-            ]
+        await rasterizeRecordingActivity(
+            baseInput({ s3_bucket: 'my-bucket', s3_key_prefix: 'exports/mp4/team-99/task-42' })
+        )
 
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                await fs.writeFile(outputPath, Buffer.alloc(1024))
-                return baseRecordingResult(outputPath, {
-                    playback_speed: 1,
-                    custom_fps: 24,
-                    inactivity_periods: inactivityPeriods,
-                })
-            })
-
-            const result = await rasterizeRecordingActivity(baseInput({ playback_speed: 1 }))
-
-            expect(result.s3_uri).toBe('s3://test-bucket/exports/mp4/team-1/task-1/uuid.mp4')
-            expect(result.video_duration_s).toBe(3)
-            expect(result.playback_speed).toBe(1)
-            expect(result.show_metadata_footer).toBe(false)
-            expect(result.inactivity_periods).toEqual(inactivityPeriods)
-            expect(result.file_size_bytes).toBeGreaterThan(0)
-            expect(result.timings.total_s).toBeGreaterThan(0)
-            expect(result.timings.setup_s).toBe(1.5)
-            expect(result.timings.capture_s).toBe(3.2)
-            expect(result.timings.upload_s).toBeGreaterThanOrEqual(0)
-        })
-
-        it('passes input fields correctly to rasterizeRecording', async () => {
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath, { playback_speed: 1, custom_fps: 24 })
-            })
-
-            const input = baseInput({
-                session_id: 'custom-session-xyz',
-                team_id: 42,
-                capture_timeout: 30,
-                playback_speed: 1,
-                recording_fps: 15,
-            })
-
-            await rasterizeRecordingActivity(input)
-
-            expect(mockedRasterizeRecording).toHaveBeenCalledWith(mockPool, input, expect.stringContaining('ph-video-'))
-        })
-
-        it('uploads to S3 with correct bucket and key prefix', async () => {
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath, { playback_speed: 1, custom_fps: 24 })
-            })
-
-            await rasterizeRecordingActivity(
-                baseInput({ s3_bucket: 'my-bucket', s3_key_prefix: 'exports/mp4/team-99/task-42' })
-            )
-
-            expect(mockedUploadToS3).toHaveBeenCalledWith(
-                expect.any(String),
-                'my-bucket',
-                'exports/mp4/team-99/task-42',
-                expect.any(String)
-            )
-        })
+        expect(mockedUploadToS3).toHaveBeenCalledWith(
+            expect.any(String),
+            'my-bucket',
+            'exports/mp4/team-99/task-42',
+            expect.any(String)
+        )
     })
 
-    describe('show_metadata_footer flag', () => {
-        it('passes show_metadata_footer through to output', async () => {
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath)
-            })
+    it('passes show_metadata_footer=true through to output', async () => {
+        mockSuccessfulRecording()
+        const result = await rasterizeRecordingActivity(baseInput({ show_metadata_footer: true }))
+        expect(result.show_metadata_footer).toBe(true)
+    })
 
-            const result = await rasterizeRecordingActivity(baseInput({ show_metadata_footer: true }))
-            expect(result.show_metadata_footer).toBe(true)
-        })
-
-        it('defaults show_metadata_footer to false when omitted', async () => {
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath)
-            })
-
-            const result = await rasterizeRecordingActivity(baseInput())
-            expect(result.show_metadata_footer).toBe(false)
-        })
+    it('rounds video_duration_s to nearest integer', async () => {
+        mockSuccessfulRecording({ capture_duration_s: 39.96 })
+        const result = await rasterizeRecordingActivity(baseInput())
+        expect(result.video_duration_s).toBe(40)
     })
 
     describe('temp file cleanup', () => {
-        it('cleans up temp files on success', async () => {
-            let videoPath: string | undefined
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                videoPath = outputPath
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath)
+        it('cleans up temp file on success', async () => {
+            let outputPath: string | undefined
+            mockedRasterizeRecording.mockImplementation(async (_pool, _input, path) => {
+                outputPath = path
+                await fs.writeFile(path, Buffer.alloc(64))
+                return baseRecordingResult(path)
             })
 
             await rasterizeRecordingActivity(baseInput())
 
-            expect(videoPath).toBeDefined()
-            await expect(fs.access(videoPath!)).rejects.toThrow()
+            expect(outputPath).toBeDefined()
+            await expect(fs.access(outputPath!)).rejects.toThrow()
         })
 
-        it('cleans up temp files on recording failure', async () => {
+        it('cleans up temp file on recording failure', async () => {
             mockedRasterizeRecording.mockRejectedValue(new Error('browser crashed'))
-
             await expect(rasterizeRecordingActivity(baseInput())).rejects.toThrow('browser crashed')
         })
 
-        it('cleans up temp files on S3 upload failure', async () => {
-            let videoPath: string | undefined
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                videoPath = outputPath
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath)
+        it('cleans up temp file on S3 upload failure', async () => {
+            let outputPath: string | undefined
+            mockedRasterizeRecording.mockImplementation(async (_pool, _input, path) => {
+                outputPath = path
+                await fs.writeFile(path, Buffer.alloc(64))
+                return baseRecordingResult(path)
             })
             mockedUploadToS3.mockRejectedValue(new Error('S3 access denied'))
 
             await expect(rasterizeRecordingActivity(baseInput())).rejects.toThrow('S3 access denied')
-            await expect(fs.access(videoPath!)).rejects.toThrow()
-        })
-    })
-
-    describe('video duration calculation', () => {
-        it('computes video_duration_s from capture_duration_s * playback_speed', async () => {
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath, {
-                    capture_duration_s: 10,
-                    playback_speed: 8,
-                })
-            })
-
-            const result = await rasterizeRecordingActivity(baseInput({ playback_speed: 8 }))
-            expect(result.video_duration_s).toBe(80)
-        })
-
-        it('applies trim to cap video duration', async () => {
-            mockedRasterizeRecording.mockImplementation(async (_pool, _input, outputPath) => {
-                await fs.writeFile(outputPath, Buffer.alloc(64))
-                return baseRecordingResult(outputPath, {
-                    capture_duration_s: 100,
-                    playback_speed: 4,
-                })
-            })
-
-            const result = await rasterizeRecordingActivity(baseInput({ trim: 60 }))
-            expect(result.video_duration_s).toBe(60)
+            await expect(fs.access(outputPath!)).rejects.toThrow()
         })
     })
 })
