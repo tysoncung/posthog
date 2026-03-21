@@ -1,6 +1,9 @@
 import { Runtime } from '@temporalio/worker'
 import { NativeConnection, Worker } from '@temporalio/worker'
+import express from 'express'
 import * as fs from 'fs/promises'
+import * as http from 'http'
+import * as prometheus from 'prom-client'
 
 import { createActivities } from './activities'
 import { BrowserPool } from './browser-pool'
@@ -8,6 +11,8 @@ import { EncryptionCodec } from './codec'
 import { config } from './config'
 import { createLogger } from './logger'
 import { loadPlayerHtml } from './recorder'
+
+prometheus.collectDefaultMetrics()
 
 const log = createLogger()
 
@@ -71,7 +76,35 @@ async function buildTLSConfig() {
     }
 }
 
+function startMetricsServer(): http.Server {
+    let ready = false
+
+    const app = express()
+    app.get(['/_health'], (_, res) => res.status(200).send('ok'))
+    app.get(['/_ready'], (_, res) => res.status(ready ? 200 : 503).send(ready ? 'ok' : 'not ready'))
+    app.get(['/metrics', '/_metrics'], async (_, res) => {
+        try {
+            res.set('Content-Type', prometheus.register.contentType)
+            res.end(await prometheus.register.metrics())
+        } catch (err) {
+            res.status(500).end()
+        }
+    })
+
+    const server = app.listen(config.metricsPort, () => {
+        log.info({ port: config.metricsPort }, 'metrics server started')
+    })
+
+    return Object.assign(server, {
+        setReady: () => {
+            ready = true
+        },
+    })
+}
+
 async function main(): Promise<void> {
+    const metricsServer = startMetricsServer() as http.Server & { setReady: () => void }
+
     const address = `${config.temporalHost}:${config.temporalPort}`
     const tls = await buildTLSConfig()
 
@@ -96,6 +129,7 @@ async function main(): Promise<void> {
     })
 
     const runningWorker = await worker
+    metricsServer.setReady()
 
     const shutdown = () => {
         log.info('shutting down')
@@ -110,6 +144,7 @@ async function main(): Promise<void> {
 
     // run() resolves after shutdown drains all in-flight activities
     await pool.shutdown()
+    metricsServer.close()
 }
 
 main().catch((err) => {

@@ -58,8 +58,11 @@ export async function capturePlayback(
     player: PlayerController,
     captureConfig: CaptureConfig,
     outputPath: string,
-    log: Logger = createLogger()
-): Promise<Pick<RecordingResult, 'capture_duration_s' | 'inactivity_periods' | 'timings'>> {
+    log: Logger = createLogger(),
+    onProgress?: () => void
+): Promise<
+    Pick<RecordingResult, 'capture_duration_s' | 'frame_count' | 'truncated' | 'inactivity_periods' | 'timings'>
+> {
     const captureStart = process.hrtime()
     let frameCount = 0
 
@@ -80,22 +83,24 @@ export async function capturePlayback(
         ffmpeg: process.env.FFMPEG_PATH || undefined,
     })
 
-    const logInterval = Math.max(10, captureConfig.captureFps)
+    const progressInterval = Math.max(10, captureConfig.captureFps)
     recorder.on('frameCaptured', () => {
         frameCount++
-        if (frameCount % logInterval === 0) {
+        if (frameCount % progressInterval === 0) {
             log.info(
                 {
                     frame: frameCount,
                     virtual_s: +(frameCount / captureConfig.captureFps).toFixed(1),
                     wall_s: +elapsed(captureStart).toFixed(1),
                 },
-                'frame captured'
+                'capture progress'
             )
+            onProgress?.()
         }
     })
 
     let virtualElapsed = 0
+    let truncated = false
     try {
         await recorder.start(outputPath)
         const vp = page.viewport()
@@ -133,7 +138,11 @@ export async function capturePlayback(
         }
 
         if (virtualElapsed >= captureConfig.captureTimeoutMs) {
-            log.warn({ timeout_s: captureConfig.captureTimeoutMs / 1000 }, 'capture timeout reached')
+            log.warn(
+                { timeout_s: captureConfig.captureTimeoutMs / 1000, frames: frameCount },
+                'capture timeout reached'
+            )
+            truncated = true
         }
     } finally {
         try {
@@ -162,6 +171,8 @@ export async function capturePlayback(
 
     return {
         capture_duration_s: captureDurationS,
+        frame_count: frameCount,
+        truncated,
         inactivity_periods: inactivityPeriods,
         timings: { setup_s: 0, capture_s: elapsed(captureStart) },
     }

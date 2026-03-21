@@ -14,6 +14,7 @@ export const config = {
     browserRecycleAfter: parseInt(process.env.BROWSER_RECYCLE_AFTER || '100', 10),
     disableBrowserSecurity: process.env.DISABLE_BROWSER_SECURITY === '1',
     captureBrowserLogs: process.env.CAPTURE_BROWSER_LOGS === '1',
+    metricsPort: parseInt(process.env.METRICS_PORT || '6740', 10),
 
     // Encryption
     secretKey: process.env.DJANGO_SECRET_KEY,

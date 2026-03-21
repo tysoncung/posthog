@@ -39,6 +39,8 @@ function baseRecordingResult(videoPath: string, overrides: Partial<RecordingResu
         video_path: videoPath,
         playback_speed: 4,
         capture_duration_s: 3.0,
+        frame_count: 72,
+        truncated: false,
         inactivity_periods: [{ ts_from_s: 0, ts_to_s: 10, active: true }],
         custom_fps: 3,
         timings: { setup_s: 1.5, capture_s: 3.2 },
@@ -81,6 +83,7 @@ describe('rasterizeRecordingActivity', () => {
         expect(result.video_duration_s).toBe(3)
         expect(result.playback_speed).toBe(1)
         expect(result.show_metadata_footer).toBe(false)
+        expect(result.truncated).toBe(false)
         expect(result.file_size_bytes).toBeGreaterThan(0)
 
         // Verify inactivity periods have video timestamps computed
@@ -99,7 +102,8 @@ describe('rasterizeRecordingActivity', () => {
             expect.objectContaining({ session_id: 'test-session-123' }),
             expect.stringContaining('ph-video-'),
             undefined,
-            expect.any(Object)
+            expect.any(Object),
+            expect.any(Function)
         )
     })
 

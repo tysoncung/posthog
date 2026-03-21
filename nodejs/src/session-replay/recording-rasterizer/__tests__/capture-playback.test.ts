@@ -191,6 +191,58 @@ describe('capturePlayback', () => {
         expect(result.capture_duration_s).toBe(6)
     })
 
+    it('returns truncated=false when recording ends normally', async () => {
+        const player = mockPlayer({ isEnded: jest.fn().mockReturnValue(true) })
+        const result = await capturePlayback(mockPage, player, baseCaptureConfig(), outputPath)
+        expect(result.truncated).toBe(false)
+    })
+
+    it('returns truncated=true when capture timeout is reached', async () => {
+        const player = mockPlayer()
+        mockRecorder.waitForTimeout.mockImplementation(() => {})
+
+        const config = baseCaptureConfig({ captureTimeoutMs: 3000 })
+        const result = await capturePlayback(mockPage, player, config, outputPath)
+        expect(result.truncated).toBe(true)
+    })
+
+    it('calls onProgress at progressInterval frame boundaries', async () => {
+        const player = mockPlayer()
+        const onProgress = jest.fn()
+        let iteration = 0
+
+        // captureFps=24, so progressInterval = max(10, 24) = 24
+        // Simulate 72 frames over 3 iterations (24 per iteration)
+        mockRecorder.waitForTimeout.mockImplementation(() => {
+            simulateFrames(24)
+            iteration++
+            if (iteration >= 3) {
+                ;(player.isEnded as jest.Mock).mockReturnValue(true)
+            }
+        })
+
+        const config = baseCaptureConfig({ captureFps: 24 })
+        await capturePlayback(mockPage, player, config, outputPath, undefined, onProgress)
+
+        // 72 frames / 24 interval = 3 calls
+        expect(onProgress).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not call onProgress before progressInterval is reached', async () => {
+        const player = mockPlayer({ isEnded: jest.fn().mockReturnValue(true) })
+        const onProgress = jest.fn()
+
+        // Only 5 frames — below progressInterval of max(10, 24) = 24
+        mockRecorder.waitForTimeout.mockImplementation(() => {
+            simulateFrames(5)
+        })
+
+        const config = baseCaptureConfig({ captureFps: 24 })
+        await capturePlayback(mockPage, player, config, outputPath, undefined, onProgress)
+
+        expect(onProgress).not.toHaveBeenCalled()
+    })
+
     it('throws when player reports an error during capture', async () => {
         const player = mockPlayer()
         let iteration = 0

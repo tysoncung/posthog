@@ -1,10 +1,12 @@
 export class RasterizationError extends Error {
     readonly retryable: boolean
+    readonly code: string
 
-    constructor(message: string, retryable: boolean, cause?: unknown) {
+    constructor(message: string, retryable: boolean, code = 'UNKNOWN', cause?: unknown) {
         super(message)
         this.name = 'RasterizationError'
         this.retryable = retryable
+        this.code = code
         if (cause) {
             this.cause = cause
         }
@@ -15,6 +17,7 @@ export class RasterizationError extends Error {
             name: this.name,
             message: this.message,
             retryable: this.retryable,
+            code: this.code,
         }
     }
 }

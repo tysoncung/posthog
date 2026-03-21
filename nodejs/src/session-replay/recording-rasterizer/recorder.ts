@@ -27,22 +27,34 @@ export function getPlayerHtml(): string {
 
 export function validateInput(input: RasterizeRecordingInput): void {
     if (!input.session_id) {
-        throw new RasterizationError('session_id is required', false)
+        throw new RasterizationError('session_id is required', false, 'INVALID_INPUT')
     }
     if (!input.team_id || input.team_id <= 0) {
-        throw new RasterizationError('team_id must be a positive integer', false)
+        throw new RasterizationError('team_id must be a positive integer', false, 'INVALID_INPUT')
     }
     if (input.playback_speed !== undefined && input.playback_speed <= 0) {
-        throw new RasterizationError(`playback_speed must be positive, got: ${input.playback_speed}`, false)
+        throw new RasterizationError(
+            `playback_speed must be positive, got: ${input.playback_speed}`,
+            false,
+            'INVALID_INPUT'
+        )
     }
     if (input.capture_timeout != null && input.capture_timeout <= 0) {
-        throw new RasterizationError(`capture_timeout must be positive, got: ${input.capture_timeout}`, false)
+        throw new RasterizationError(
+            `capture_timeout must be positive, got: ${input.capture_timeout}`,
+            false,
+            'INVALID_INPUT'
+        )
     }
     if (input.recording_fps !== undefined && input.recording_fps <= 0) {
-        throw new RasterizationError(`recording_fps must be positive, got: ${input.recording_fps}`, false)
+        throw new RasterizationError(
+            `recording_fps must be positive, got: ${input.recording_fps}`,
+            false,
+            'INVALID_INPUT'
+        )
     }
     if (input.trim != null && input.trim <= 0) {
-        throw new RasterizationError(`trim must be positive, got: ${input.trim}`, false)
+        throw new RasterizationError(`trim must be positive, got: ${input.trim}`, false, 'INVALID_INPUT')
     }
 }
 
@@ -90,7 +102,8 @@ export async function rasterizeRecording(
     input: RasterizeRecordingInput,
     outputPath: string,
     cfg: typeof defaultConfig = defaultConfig,
-    log: Logger = createLogger({ session_id: input.session_id, team_id: input.team_id })
+    log: Logger = createLogger({ session_id: input.session_id, team_id: input.team_id }),
+    onProgress?: () => void
 ): Promise<RecordingResult> {
     validateInput(input)
 
@@ -110,20 +123,23 @@ export async function rasterizeRecording(
         const playerConfig = buildPlayerConfig(input, captureConfig.playbackSpeed, cfg)
 
         log.info('loading player')
-        await player.load(baseHtml, cfg.siteUrl)
+        await player.load(baseHtml, cfg.siteUrl, playerConfig)
         log.info('player loaded, waiting for recording data')
 
         await player.waitForStart(playerConfig)
         log.info('recording started')
+        onProgress?.()
 
         const setupS = elapsed(setupStart)
 
-        const captureResult = await capturePlayback(page, player, captureConfig, outputPath, log)
+        const captureResult = await capturePlayback(page, player, captureConfig, outputPath, log, onProgress)
 
         return {
             video_path: outputPath,
             playback_speed: captureConfig.playbackSpeed,
             capture_duration_s: captureResult.capture_duration_s,
+            frame_count: captureResult.frame_count,
+            truncated: captureResult.truncated,
             inactivity_periods: captureResult.inactivity_periods,
             custom_fps: captureConfig.outputFps,
             timings: { setup_s: setupS, capture_s: captureResult.timings.capture_s },

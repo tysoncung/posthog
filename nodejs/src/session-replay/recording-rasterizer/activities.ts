@@ -36,6 +36,7 @@ async function rasterizeRecordingActivity(
     const { activePages } = pool.stats
     log.info({ active_pages: activePages }, 'starting activity')
 
+    RasterizationMetrics.activityStarted()
     const activityStart = process.hrtime()
     const id = randomUUID()
     const workDir = process.env.VIDEO_WORK_DIR || os.tmpdir()
@@ -43,8 +44,10 @@ async function rasterizeRecordingActivity(
 
     const timings: ActivityTimings = { total_s: 0, setup_s: 0, capture_s: 0, upload_s: 0 }
 
+    const onProgress = () => Context.current().heartbeat()
+
     try {
-        const result = await rasterizeRecording(pool, input, outputPath, undefined, log)
+        const result = await rasterizeRecording(pool, input, outputPath, undefined, log, onProgress)
         timings.setup_s = result.timings.setup_s
         timings.capture_s = result.timings.capture_s
         RasterizationMetrics.observeSetup('success', timings.setup_s)
@@ -60,12 +63,21 @@ async function rasterizeRecordingActivity(
         const stat = await fs.stat(outputPath)
         timings.total_s = elapsed(activityStart)
         RasterizationMetrics.observeActivity('success', timings.total_s)
+        RasterizationMetrics.observeVideo(result.capture_duration_s, stat.size, result.frame_count)
+
+        // Total recording duration = active playback time + skipped inactivity
+        const activeSessionS = result.capture_duration_s * result.playback_speed
+        const skippedS = result.inactivity_periods
+            .filter((p) => !p.active && p.ts_to_s != null)
+            .reduce((sum, p) => sum + (p.ts_to_s! - p.ts_from_s), 0)
+        RasterizationMetrics.observeRecordingDuration(activeSessionS + skippedS)
 
         const output: RasterizeRecordingOutput = {
             s3_uri: s3Uri,
             video_duration_s: Math.round(result.capture_duration_s),
             playback_speed: result.playback_speed,
             show_metadata_footer: !!input.show_metadata_footer,
+            truncated: result.truncated,
             inactivity_periods: periods,
             file_size_bytes: stat.size,
             timings,
@@ -86,8 +98,14 @@ async function rasterizeRecordingActivity(
     } catch (err) {
         timings.total_s = elapsed(activityStart)
         RasterizationMetrics.observeActivity('error', timings.total_s)
+        if (err instanceof RasterizationError) {
+            RasterizationMetrics.incrementError(err.code, err.retryable)
+        } else {
+            RasterizationMetrics.incrementError('UNKNOWN', true)
+        }
         throw toActivityError(err)
     } finally {
+        RasterizationMetrics.activityFinished()
         await fs.rm(outputPath, { force: true })
     }
 }

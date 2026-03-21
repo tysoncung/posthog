@@ -42,6 +42,7 @@ export interface RasterizeRecordingOutput {
     video_duration_s: number // actual playback duration of the output video
     playback_speed: number
     show_metadata_footer: boolean
+    truncated: boolean // true when capture_timeout stopped the recording early
     inactivity_periods: InactivityPeriod[]
     file_size_bytes: number
     timings: ActivityTimings
@@ -52,6 +53,8 @@ export interface RecordingResult {
     video_path: string
     playback_speed: number
     capture_duration_s: number // wall-clock seconds of useful capture (up to RECORDING_ENDED)
+    frame_count: number // total frames captured
+    truncated: boolean // true when capture_timeout stopped the recording early
     inactivity_periods: InactivityPeriod[]
     custom_fps: number
     timings: Pick<ActivityTimings, 'setup_s' | 'capture_s'>
